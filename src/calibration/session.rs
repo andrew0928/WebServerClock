@@ -45,14 +45,22 @@ pub(super) struct ProbeReply {
     pub date: Option<i64>,
 }
 
+pub(super) struct ProbeAttempt {
+    /// UTC time sampled immediately before the HTTP request is launched.
+    pub at: DateTime<Utc>,
+    /// Monotonic elapsed time sampled at the same point as `at`.
+    pub sent: Duration,
+    pub reply: Option<ProbeReply>,
+}
+
 /// All elapsed times and deadlines use one monotonic origin. A probe must return
-/// by its deadline; None denotes a timeout or an unsuccessful HEAD request.
+/// by its deadline; an absent reply denotes a timeout or unsuccessful HEAD request.
 pub(super) trait CalibrationRuntime {
     fn elapsed(&self) -> Duration;
     fn utc_now(&self) -> DateTime<Utc>;
     fn draw(&mut self, range: RangeInclusive<u16>) -> u16;
     async fn wait_until(&mut self, time: Duration);
-    async fn probe_until(&mut self, deadline: Duration) -> Option<ProbeReply>;
+    async fn probe_until(&mut self, deadline: Duration) -> ProbeAttempt;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -66,6 +74,10 @@ pub struct BoundaryResult {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CalibrationEvent {
     Preparing,
+    /// UTC timestamp sampled immediately before a probe request is launched.
+    ProbeStarted {
+        at: DateTime<Utc>,
+    },
     Initialized {
         mean_half_rtt_ms: f64,
         fine_step_ms: Option<u16>,
@@ -107,7 +119,7 @@ async fn run(
     mut emit: impl FnMut(CalibrationEvent) -> io::Result<()>,
 ) -> io::Result<bool> {
     emit(CalibrationEvent::Preparing)?;
-    let baseline = prepare(runtime).await;
+    let baseline = prepare(runtime, &mut emit).await?;
     let Some(mean_half_rtt_ms) = baseline.mean_half_ms() else {
         return Ok(false);
     };
@@ -148,20 +160,24 @@ async fn run(
     Ok(success)
 }
 
-async fn prepare(runtime: &mut impl CalibrationRuntime) -> RttStats {
+async fn prepare(
+    runtime: &mut impl CalibrationRuntime,
+    emit: &mut impl FnMut(CalibrationEvent) -> io::Result<()>,
+) -> io::Result<RttStats> {
     let mut stats = RttStats::default();
     let mut scheduled = runtime.elapsed();
     for _ in 0..BASELINE_PROBES {
         runtime.wait_until(scheduled).await;
-        let sent = runtime.elapsed();
-        scheduled = sent + SECOND;
-        let reply = runtime.probe_until(scheduled).await;
+        let deadline = runtime.elapsed() + SECOND;
+        let attempt = runtime.probe_until(deadline).await;
         let received = runtime.elapsed();
-        if reply.is_some() && received <= scheduled {
-            stats.add(received - sent);
+        emit(CalibrationEvent::ProbeStarted { at: attempt.at })?;
+        scheduled = attempt.sent + SECOND;
+        if attempt.reply.is_some() && received <= deadline {
+            stats.add(received - attempt.sent);
         }
     }
-    stats
+    Ok(stats)
 }
 
 async fn find_boundary(
@@ -179,16 +195,20 @@ async fn find_boundary(
             break;
         }
         runtime.wait_until(origin + next).await;
-        let sent = runtime.elapsed();
-        if sent >= deadline {
+        let before_probe = runtime.elapsed();
+        if before_probe >= deadline {
             break;
         }
-        let reply = runtime.probe_until(deadline.min(sent + SECOND)).await;
+        let attempt = runtime
+            .probe_until(deadline.min(before_probe + SECOND))
+            .await;
+        let sent = attempt.sent;
         let received = runtime.elapsed();
+        emit(CalibrationEvent::ProbeStarted { at: attempt.at })?;
         if received >= deadline {
             break;
         }
-        if reply.is_some() {
+        if attempt.reply.is_some() {
             rtts.add(received - sent);
             emit(CalibrationEvent::RoundRtt {
                 number,
@@ -197,7 +217,11 @@ async fn find_boundary(
         }
         let was_coarse = search.fine.is_none();
         if search
-            .observe(sent - origin, received - origin, reply.and_then(|r| r.date))
+            .observe(
+                sent - origin,
+                received - origin,
+                attempt.reply.and_then(|r| r.date),
+            )
             .is_err()
         {
             return Ok((None, rtts.mean_half_ms()));

@@ -10,6 +10,7 @@ public sealed record BoundaryResult(double DiffMs, int StepMs);
 
 public abstract record CalibrationEvent;
 public sealed record Preparing() : CalibrationEvent;
+public sealed record ProbeStarted(DateTimeOffset At) : CalibrationEvent;
 public sealed record Initialized(double MeanHalfRttMs, int? FineStepMs) : CalibrationEvent;
 public sealed record Calibrating(long Count, int StepMs) : CalibrationEvent;
 public sealed record RoundRtt(long Count, double MeanHalfRttMs) : CalibrationEvent;
@@ -30,6 +31,12 @@ Rust 的對應入口為 `calibrate(client, url, options, emit).await`。有限�
 2. 每輪各自抽取 0–1000 ms 的整數延遲，包含兩端。等待後，以 1.100 秒週期發出請求，使相位每次前進 100 ms。每輪最多 20 秒，含隨機等待。
 3. 每筆計算 `diff = HTTP Date − 本機請求起訖中點`。一般相鄰樣本的 diff 會減少一個步長；跨越截斷邊界時，diff 會多跳一秒。因此，100 ms 粗掃時預期觀察到約 **+900 ms**，10 ms 細掃時約 **+990 ms**。實作要求相鄰有效樣本的中點間隔和 diff 增量均落在 [0.5, 1.5) 秒，且樣本時差區間相容。失敗取樣或切換掃描區間會中斷配對。
 4. **只比較邊界兩側的兩筆 diff，選絕對值較小者，保留正負號。** 絕對值相同時選較晚的一筆。粗掃確認後進入細掃，在細掃確認新邊界時以該對樣本重新選值。到期若只確認粗掃，結果標明 100 ms；整輪都沒有確認跨越或樣本互相矛盾，則回報該輪未取得結果。下一輪從新的隨機延遲重新開始。
+
+## 0.2.1　偵測起點與排程
+
+在 HTTP 層建立並送出 HEAD 前，緊接著讀取 UTC 與單調時鐘。UTC 供 CLI 顯示發動時間；單調時鐘的讀值供 RTT、請求中點及下一次準備量測使用。這讓顯示與計算對應到同一次請求的發動位置。請求返回後先記錄接收時間，再回報帶有發動時間的 `ProbeStarted` 事件，以免輸出時間算入 RTT。
+
+粗掃沿用既有排程，每次將上一個預定發動時刻加上 1100 ms，再用單調時鐘等到該時刻。這樣請求耗時只會縮短剩餘等待時間。逐筆時間由逐行模式的 `--verbose` 開啟，於準備階段或輪次結束時集中輸出。[計時與輸出規格](../spec/calibration.md)
 
 ## 結果判讀
 

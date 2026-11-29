@@ -47,7 +47,9 @@ impl CalibrationRuntime for Fake {
     async fn wait_until(&mut self, time: Duration) {
         self.now = self.now.max(time);
     }
-    async fn probe_until(&mut self, deadline: Duration) -> Option<ProbeReply> {
+    async fn probe_until(&mut self, deadline: Duration) -> ProbeAttempt {
+        let at = self.utc_now();
+        let sent = self.now;
         let i = self.calls.len();
         self.calls.push(self.now);
         let rtt = if i < 5 {
@@ -57,12 +59,20 @@ impl CalibrationRuntime for Fake {
         };
         let Some(rtt) = rtt else {
             self.now = deadline;
-            return None;
+            return ProbeAttempt {
+                at,
+                sent,
+                reply: None,
+            };
         };
         self.now += Duration::from_millis(rtt);
         if self.now > deadline {
             self.now = deadline;
-            return None;
+            return ProbeAttempt {
+                at,
+                sent,
+                reply: None,
+            };
         }
         let number = self.round_starts.len();
         // First round has +600 ms; subsequent rounds have -600 ms. The
@@ -80,9 +90,13 @@ impl CalibrationRuntime for Fake {
             && self
                 .valid_dates_per_round
                 .is_none_or(|limit| i - self.round_starts[number - 1].1 < limit);
-        Some(ProbeReply {
-            date: valid.then_some(stamp),
-        })
+        ProbeAttempt {
+            at,
+            sent,
+            reply: Some(ProbeReply {
+                date: valid.then_some(stamp),
+            }),
+        }
     }
 }
 
@@ -106,7 +120,7 @@ async fn five_baseline_slots_then_one_delay_and_independent_search_per_result() 
     assert!(ok);
     let events: Vec<_> = events
         .into_iter()
-        .filter(|event| !matches!(event, RoundRtt { .. }))
+        .filter(|event| !matches!(event, RoundRtt { .. } | ProbeStarted { .. }))
         .collect();
     assert_eq!(events.len(), 11);
     assert_eq!(
@@ -186,14 +200,19 @@ async fn baseline_failures_and_invalid_options() {
     }
     let mut io = Fake::new(0, &[]);
     io.baseline_rtts = [None, Some(60), Some(100), None, Some(200)];
-    let baseline = prepare(&mut io).await;
+    let baseline = prepare(&mut io, &mut |_| Ok(())).await.unwrap();
     assert_eq!(baseline.count, 3);
     assert_eq!(baseline.mean_half_ms(), Some(60.0));
     let mut failed = Fake::new(0, &[]);
     failed.baseline_rtts = [None; 5];
+    let (ok, events) = record(&mut failed, 1, None).await;
+    assert!(!ok);
     assert_eq!(
-        record(&mut failed, 1, None).await,
-        (false, vec![CalibrationEvent::Preparing])
+        events
+            .into_iter()
+            .filter(|event| !matches!(event, CalibrationEvent::ProbeStarted { .. }))
+            .collect::<Vec<_>>(),
+        vec![CalibrationEvent::Preparing]
     );
     assert_eq!(failed.calls.len(), 5);
     assert!(failed.round_starts.is_empty());

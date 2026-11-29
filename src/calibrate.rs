@@ -39,7 +39,9 @@ impl Progress {
     pub fn stage(&mut self, event: CalibrationEvent) -> io::Result<()> {
         match event {
             CalibrationEvent::Preparing => self.show("準備中"),
-            CalibrationEvent::Initialized { .. } | CalibrationEvent::RoundRtt { .. } => Ok(()),
+            CalibrationEvent::ProbeStarted { .. }
+            | CalibrationEvent::Initialized { .. }
+            | CalibrationEvent::RoundRtt { .. } => Ok(()),
             CalibrationEvent::Calibrating { number, step_ms } => {
                 self.show(format_args!("校正中 count = {number}（{step_ms} ms）"))
             }
@@ -89,6 +91,7 @@ impl RoundProgress {
     pub fn observe(&mut self, event: CalibrationEvent) {
         match event {
             CalibrationEvent::Preparing => {}
+            CalibrationEvent::ProbeStarted { .. } => {}
             CalibrationEvent::Initialized { fine_step_ms, .. } => self.fine_step_ms = fine_step_ms,
             CalibrationEvent::Calibrating {
                 number,
@@ -141,14 +144,18 @@ struct LineOutput {
     round: RoundProgress,
     interactive: bool,
     preview_visible: bool,
+    verbose: bool,
+    probe_starts: Vec<String>,
 }
 
 impl LineOutput {
-    fn new(interactive: bool) -> Self {
+    fn new(interactive: bool, verbose: bool) -> Self {
         Self {
             round: RoundProgress::default(),
             interactive,
             preview_visible: false,
+            verbose,
+            probe_starts: Vec::new(),
         }
     }
     fn clear_preview(&mut self, out: &mut impl Write) -> io::Result<()> {
@@ -157,6 +164,13 @@ impl LineOutput {
             self.preview_visible = false;
         }
         Ok(())
+    }
+
+    fn flush_probe_starts(&mut self, out: &mut impl Write) -> io::Result<()> {
+        for time in self.probe_starts.drain(..) {
+            writeln!(out, "- [{time}] 發動偵測")?;
+        }
+        out.flush()
     }
 
     fn preview(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
@@ -190,6 +204,13 @@ impl LineOutput {
         let time = timestamp.format("%H:%M:%S");
         match event {
             CalibrationEvent::Preparing | CalibrationEvent::RoundRtt { .. } => return Ok(()),
+            CalibrationEvent::ProbeStarted { at } => {
+                if self.verbose {
+                    self.probe_starts
+                        .push(at.with_timezone(&Local).format("%H:%M:%S%.3f").to_string());
+                }
+                return Ok(());
+            }
             CalibrationEvent::Calibrating { number, step_ms } => {
                 if !self.interactive {
                     return Ok(());
@@ -204,6 +225,7 @@ impl LineOutput {
                 mean_half_rtt_ms,
                 fine_step_ms,
             } => {
+                self.flush_probe_starts(out)?;
                 write!(
                     out,
                     "- [{time}] 初始化，RTT/2: {mean_half_rtt_ms:.1}ms，位移: 100ms"
@@ -219,6 +241,7 @@ impl LineOutput {
                 mean_half_rtt_ms,
             } => {
                 self.clear_preview(out)?;
+                self.flush_probe_starts(out)?;
                 write!(
                     out,
                     "- [{time}] 檢測中，count = {number}，{}",
@@ -240,21 +263,31 @@ impl LineOutput {
 
 impl Drop for LineOutput {
     fn drop(&mut self) {
-        if self.preview_visible {
+        if self.preview_visible || !self.probe_starts.is_empty() {
             let mut out = io::stdout().lock();
-            let _ = self.clear_preview(&mut out).and_then(|()| out.flush());
+            let _ = self
+                .clear_preview(&mut out)
+                .and_then(|()| self.flush_probe_starts(&mut out))
+                .and_then(|()| out.flush());
         }
     }
 }
 
-pub async fn run(client: &Client, url: &Url, options: CalibrationOptions) -> io::Result<bool> {
-    let mut lines = LineOutput::new(io::stdout().is_terminal());
+pub async fn run(
+    client: &Client,
+    url: &Url,
+    options: CalibrationOptions,
+    verbose: bool,
+) -> io::Result<bool> {
+    let mut lines = LineOutput::new(io::stdout().is_terminal(), verbose);
     let mut initialized = false;
-    let success = calibrate(client, url, options, |event| {
+    let outcome = calibrate(client, url, options, |event| {
         initialized |= matches!(event, CalibrationEvent::Initialized { .. });
         lines.event(event, &mut io::stdout().lock())
     })
-    .await?;
+    .await;
+    lines.flush_probe_starts(&mut io::stdout().lock())?;
+    let success = outcome?;
     if !initialized {
         writeln!(
             io::stderr().lock(),
@@ -272,7 +305,7 @@ mod tests {
 
     #[test]
     fn terminal_replaces_each_stage_in_place_and_adds_result_fields_only_at_completion() {
-        let mut lines = LineOutput::new(true);
+        let mut lines = LineOutput::new(true, false);
         let mut out = Vec::new();
         lines
             .event(
@@ -331,7 +364,7 @@ mod tests {
 
     #[test]
     fn reports_which_stages_confirmed_a_crossing_and_handles_missing_rtt() {
-        let mut lines = LineOutput::new(false);
+        let mut lines = LineOutput::new(false, false);
         let mut out = Vec::new();
         lines
             .event(

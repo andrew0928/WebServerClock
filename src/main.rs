@@ -37,7 +37,7 @@ async fn main() -> ExitCode {
         if cli.monitor {
             monitor::run(&client, &url, options).await
         } else {
-            calibrate::run(&client, &url, options).await
+            calibrate::run(&client, &url, options, cli.verbose).await
         }
     };
     let result = tokio::select! {

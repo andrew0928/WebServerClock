@@ -1,4 +1,4 @@
-use super::session::{CalibrationRuntime, ProbeReply};
+use super::session::{CalibrationRuntime, ProbeAttempt, ProbeReply};
 use chrono::{DateTime, Utc};
 use reqwest::{
     Client, Url,
@@ -26,16 +26,29 @@ impl CalibrationRuntime for HttpRuntime<'_> {
     async fn wait_until(&mut self, time: Duration) {
         sleep_until(self.origin + time).await;
     }
-    async fn probe_until(&mut self, deadline: Duration) -> Option<ProbeReply> {
+    async fn probe_until(&mut self, deadline: Duration) -> ProbeAttempt {
+        let at = Utc::now();
+        let sent = self.elapsed();
         let response = timeout_at(
             self.origin + deadline,
             self.client.head(self.url.clone()).send(),
         )
         .await
-        .ok()?
-        .ok()?;
+        .ok()
+        .and_then(|result| result.ok());
+        let Some(response) = response else {
+            return ProbeAttempt {
+                at,
+                sent,
+                reply: None,
+            };
+        };
         if !response.status().is_success() {
-            return None;
+            return ProbeAttempt {
+                at,
+                sent,
+                reply: None,
+            };
         }
         let headers = response.headers();
         let fresh = headers
@@ -51,6 +64,10 @@ impl CalibrationRuntime for HttpRuntime<'_> {
         } else {
             None
         };
-        Some(ProbeReply { date })
+        ProbeAttempt {
+            at,
+            sent,
+            reply: Some(ProbeReply { date }),
+        }
     }
 }

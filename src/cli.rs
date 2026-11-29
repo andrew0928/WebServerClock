@@ -22,6 +22,10 @@ pub struct Cli {
     #[arg(short = 'm', long)]
     pub monitor: bool,
 
+    /// 在逐行模式列出每次 HTTP 偵測發動的本地時間
+    #[arg(long, conflicts_with_all = ["monitor", "skill"])]
+    pub verbose: bool,
+
     /// 逐行模式的校正輪數（預設 4）
     #[arg(long, conflicts_with_all = ["continuous", "monitor", "skill"], value_parser = clap::value_parser!(u32).range(1..))]
     pub count: Option<u32>,
